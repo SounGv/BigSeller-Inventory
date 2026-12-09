@@ -24,6 +24,10 @@ export const SKU_INVENTORY_REPORT_EXPECTED_HEADERS = [
   'ชื่อSKU', 'ชื่อคลังสินค้า', 'สต็อกที่มีอยู่', 'คำสั่งซื้อที่ล็อคแล้ว', 'สต็อกพร้อมขายในคลัง',
 ];
 
+// The warehouse filter answers slowly at times (two clicks timed out at 3 s in the 17:00 run on 2026-12-09 and passed on retry).
+// 3 attempts of 10 s instead of the helper's 8 of 3 s: the guide pop-up is still dismissed before each attempt.
+const FILTER_CLICK = { timeout: 10_000, maxAttempts: 3 };
+
 /**
  * True when a filter option is the warehouse we want. BigSeller renamed warehouses in the filter without notice (seen
  * 2026-12-09: "STOCK_12 คลังของคืน" became "STOCK_12 คลังของคืน ออนไลน์", "STOCK_14" became "STOCK_14 ว่าง"), and an exact
@@ -121,7 +125,7 @@ export class BigSellerSkuInventoryPage {
    * default is the right one.
    */
   async selectWarehouse(name: string): Promise<void> {
-    await clickThroughGuide(this.page, this.warehouseFilterTrigger);
+    await clickThroughGuide(this.page, this.warehouseFilterTrigger, FILTER_CLICK);
     await humanDelay(200, 500);
     await this.warehouseOptionGroup.waitFor({ state: 'visible' });
 
@@ -142,15 +146,15 @@ export class BigSellerSkuInventoryPage {
       const label = labels.nth(i);
       const isChecked = ((await label.getAttribute('class')) ?? '').includes('ant-checkbox-wrapper-checked');
       if (i === wantedIndex && !isChecked) {
-        await clickThroughGuide(this.page, label);
+        await clickThroughGuide(this.page, label, FILTER_CLICK);
         await humanDelay(100, 300);
       } else if (i !== wantedIndex && isChecked) {
-        await clickThroughGuide(this.page, label);
+        await clickThroughGuide(this.page, label, FILTER_CLICK);
         await humanDelay(100, 300);
       }
     }
 
-    await clickThroughGuide(this.page, this.warehouseConfirmButton);
+    await clickThroughGuide(this.page, this.warehouseConfirmButton, FILTER_CLICK);
     await humanDelay();
   }
 
