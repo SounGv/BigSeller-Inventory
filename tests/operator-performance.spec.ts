@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
+import { OPERATOR_PERFORMANCE_API_FIELDS, apiRowToExportRow } from '../src/bigseller/operator-performance-page.js';
 import {
   OPERATOR_PERFORMANCE_EXPORT_HEADERS,
+  OPERATOR_PERFORMANCE_METRICS,
   buildOperatorPerformanceDryRunReport,
   buildOperatorPerformanceKey,
   parseOperatorPerformanceRow,
@@ -95,5 +97,35 @@ test.describe('buildOperatorPerformanceDryRunReport', () => {
     expect(revised.to_update).toBe(1);
     expect(revised.sample_diff[0].existing?.metrics.pickParcels).toBe(428);
     expect(revised.sample_diff[0].incoming.metrics.pickParcels).toBe(500);
+  });
+});
+
+test.describe('apiRowToExportRow (BigSeller report page JSON)', () => {
+  // Real row read from packagedAnalytics/pageList.json on 2026-12-09 (toon, 01 ธ.ค. 2026).
+  const apiRow = {
+    uid: 1084971, statisticalDate: '01 ธ.ค. 2026', operator: 'toon@UJR3010716',
+    arrangeOrdersNum: 6, printFaceSheetNum: 395, printPickNum: 0, deliverGoodsNum: 0, printInvoiceNum: 0, pdaPickNum: 536,
+    pickWaveNum: 35, pickParcelsNum: 538, pickSkuNum: 699, sortWaveNum: 0, sortParcelsNum: 0, sortSkuNum: 0,
+    packWaveNum: 23, packParcelsNum: 392, packSkuNum: 456, inspectionWareCount: 0, inspectionPackageCount: 0, inspectionSkuCount: 0,
+    pickSingleItemSingularNum: 499, pickSingleItemPluralNum: 25, pickMultipleItemsMixedNum: 14,
+    packSingleItemSingularNum: 365, packSingleItemPluralNum: 20, packMultipleItemsMixedNum: 7,
+    sortSingleItemSingularNum: 0, sortSingleItemPluralNum: 0, sortMultipleItemsMixedNum: 0,
+    scanSendImageOrderNum: 0, scanSendImageMessageNum: 0,
+  };
+
+  test('maps to the tab shape and parses to the right figures', () => {
+    const parsed = parseOperatorPerformanceRow(apiRowToExportRow(apiRow));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.row.date).toBe('2026-12-01');
+    expect(parsed.row.operator).toBe('toon@UJR3010716');
+    expect(parsed.row.metrics).toMatchObject({ manageOrders: 6, printLabel: 395, pdaPick: 536, pickParcels: 538, packParcels: 392, pickSingleSkuSingleQty: 499, packMultiSku: 7 });
+  });
+
+  test('every metric has its own API field', () => {
+    const fields = OPERATOR_PERFORMANCE_METRICS.map((m) => OPERATOR_PERFORMANCE_API_FIELDS[m.key]);
+    expect(fields.every(Boolean)).toBe(true);
+    expect(new Set(fields).size).toBe(OPERATOR_PERFORMANCE_METRICS.length);
+    expect(Object.keys(apiRow).filter((k) => !['uid', 'statisticalDate', 'operator'].includes(k)).sort()).toEqual([...fields].sort());
   });
 });

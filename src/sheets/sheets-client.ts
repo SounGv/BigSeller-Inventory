@@ -23,8 +23,9 @@ export class SheetsClient {
     private readonly spreadsheetId: string,
   ) {}
 
-  static async create(): Promise<SheetsClient> {
-    const spreadsheetId = process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
+  /** `spreadsheetIdOverride`: use another workbook than GOOGLE_SHEETS_SPREADSHEET_ID (e.g. the team report workbook). */
+  static async create(spreadsheetIdOverride?: string): Promise<SheetsClient> {
+    const spreadsheetId = spreadsheetIdOverride ?? process.env.GOOGLE_SHEETS_SPREADSHEET_ID;
     if (!spreadsheetId) {
       throw new Error('GOOGLE_SHEETS_SPREADSHEET_ID is not set in .env');
     }

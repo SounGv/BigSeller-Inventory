@@ -25,6 +25,20 @@ export const SKU_INVENTORY_REPORT_EXPECTED_HEADERS = [
 ];
 
 /**
+ * True when a filter option is the warehouse we want. BigSeller renamed warehouses in the filter without notice (seen
+ * 2026-12-09: "STOCK_12 คลังของคืน" became "STOCK_12 คลังของคืน ออนไลน์", "STOCK_14" became "STOCK_14 ว่าง"), and an exact
+ * text match then found nothing and every later warehouse failed too. The code before the first space ("STOCK_12") is the
+ * stable part, so an exact match wins and otherwise the codes are compared.
+ */
+export function warehouseOptionMatches(optionText: string, wanted: string): boolean {
+  const option = optionText.trim();
+  const name = wanted.trim();
+  if (option === name) return true;
+  const code = (text: string) => text.split(/\s+/)[0];
+  return code(option) === code(name);
+}
+
+/**
  * Page Object for BigSeller's SKU-level totals page ("รายการสินค้าคงคลัง") — a
  * DIFFERENT page from the location-level "ตำแหน่งสต๊อค" view handled by
  * `inventory-page.ts`. This one gives one row per SKU per warehouse (totals
@@ -113,14 +127,24 @@ export class BigSellerSkuInventoryPage {
 
     const labels = this.warehouseOptionGroup.locator('label.ant-checkbox-wrapper');
     const count = await labels.count();
+    const texts: string[] = [];
+    for (let i = 0; i < count; i++) texts.push(((await labels.nth(i).textContent()) ?? '').trim());
+    // Stop before touching anything when the warehouse is not in the list: ticking and unticking with no match would
+    // leave the filter empty and break every warehouse that follows (seen 2026-12-09).
+    if (!texts.some((text) => warehouseOptionMatches(text, name))) {
+      await this.page.keyboard.press('Escape');
+      throw new Error(`Warehouse "${name}" is not in the BigSeller filter. Options: ${texts.join(' | ')}`);
+    }
+    // One match only: with two options sharing a code, take the exact text if there is one, else the first.
+    const exactIndex = texts.findIndex((text) => text === name);
+    const wantedIndex = exactIndex >= 0 ? exactIndex : texts.findIndex((text) => warehouseOptionMatches(text, name));
     for (let i = 0; i < count; i++) {
       const label = labels.nth(i);
-      const text = (await label.textContent())?.trim();
       const isChecked = ((await label.getAttribute('class')) ?? '').includes('ant-checkbox-wrapper-checked');
-      if (text === name && !isChecked) {
+      if (i === wantedIndex && !isChecked) {
         await clickThroughGuide(this.page, label);
         await humanDelay(100, 300);
-      } else if (text !== name && isChecked) {
+      } else if (i !== wantedIndex && isChecked) {
         await clickThroughGuide(this.page, label);
         await humanDelay(100, 300);
       }
