@@ -17,6 +17,7 @@
     "sync:warehouse-backlog": "tsx scripts/sync-warehouse-backlog.ts",
     "sync:operator-wave-ranking": "tsx scripts/sync-operator-wave-ranking.ts",
     "sync:sales-summary": "tsx scripts/sync-sales-summary.ts",
+    "sync:sales-daily": "tsx scripts/sync-sales-daily.ts",
     "reconcile:decoy-warehouse": "tsx scripts/reconcile-decoy-warehouse.ts",
     "sync:order-funnel": "tsx scripts/sync-order-funnel.ts",
     "sync:best-sellers": "tsx scripts/sync-best-sellers.ts",
