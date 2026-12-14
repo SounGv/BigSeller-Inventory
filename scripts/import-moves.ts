@@ -1,14 +1,16 @@
 import 'dotenv/config';
 import { SheetsClient } from '../src/sheets/sheets-client.js';
-import { getLatestSuccessfulRunId } from '../src/services/run-data.js';
+import { getLatestSuccessfulRunId, readRowsForRunId } from '../src/services/run-data.js';
 import { exportMoveFiles } from '../src/services/move-export-service.js';
 import { validateMoveFiles } from '../src/services/move-validation-service.js';
 import { importFiles, updateTransferPlanStatus } from '../src/services/import-moves-service.js';
 import { notifyTransferBillCreated } from '../src/services/line-notify-service.js';
 import { recordPendingDocuments, sendTrackingPrompt } from '../src/services/transfer-tracking-service.js';
+import { filterMoveFilesForImport, formatContinueOtherZonesMessage, remainingPlannedZones, summarizePlanByZone } from '../src/services/transfer-reuse.js';
 import { logger } from '../src/utils/logger.js';
 
 const WAREHOUSE_NAME = process.env.INVENTORY_WAREHOUSE_NAME ?? 'STOCK_5';
+const SHEET_TRANSFER_PLAN = process.env.SHEET_TRANSFER_PLAN ?? 'DB_TRANSFER_PLAN';
 
 /**
  * Phase 9, real mode. Gated by `AUTO_IMPORT=true` — with it unset/false this
@@ -18,6 +20,11 @@ const WAREHOUSE_NAME = process.env.INVENTORY_WAREHOUSE_NAME ?? 'STOCK_5';
  * src/services/import-moves-service.ts — shared with the LINE command-bot
  * (src/services/transfer-command-service.ts) so both entry points run the
  * exact same, live-debugged behavior.
+ *
+ * TARGET_ZONE_FILTER (optional, e.g. 01U) imports only files whose target
+ * pick positions match that prefix, leaving other PLANNED rows for a later
+ * command on the same runId. MOVE_ZONE_FILTER still filters by source
+ * position (historical name: the ZoneFile.zone field is the source bin).
  */
 async function main() {
   const autoImport = (process.env.AUTO_IMPORT ?? 'false').toLowerCase() === 'true';
@@ -40,12 +47,17 @@ async function main() {
     process.exit(1);
   }
 
-  const zoneFilter = (process.env.MOVE_ZONE_FILTER ?? '').split(',').map((z) => z.trim()).filter(Boolean);
-  const files = zoneFilter.length > 0 ? allFiles.filter((f) => zoneFilter.includes(f.zone)) : allFiles;
-  if (zoneFilter.length > 0) {
-    console.log(`MOVE_ZONE_FILTER=${zoneFilter.join(',')} — นำเข้าเฉพาะ ${files.length}/${allFiles.length} ไฟล์`);
+  const sourceFilter = (process.env.MOVE_ZONE_FILTER ?? '').split(',').map((z) => z.trim()).filter(Boolean);
+  const targetZoneFilter = process.env.TARGET_ZONE_FILTER?.trim() || undefined;
+  const files = filterMoveFilesForImport(allFiles, { sourceZones: sourceFilter, targetZonePrefix: targetZoneFilter });
+  if (sourceFilter.length > 0 || targetZoneFilter) {
+    const bits = [
+      sourceFilter.length > 0 ? `MOVE_ZONE_FILTER=${sourceFilter.join(',')}` : '',
+      targetZoneFilter ? `TARGET_ZONE_FILTER=${targetZoneFilter}` : '',
+    ].filter(Boolean);
+    console.log(`${bits.join(' ')} — นำเข้าเฉพาะ ${files.length}/${allFiles.length} ไฟล์`);
     if (files.length === 0) {
-      console.error(`[REFUSED] ไม่พบไฟล์โซนที่ตรงกับ MOVE_ZONE_FILTER (${zoneFilter.join(', ')})`);
+      console.error(`[REFUSED] ไม่พบไฟล์ที่ตรงกับตัวกรอง (${bits.join(', ')})`);
       process.exit(1);
     }
   }
@@ -57,6 +69,14 @@ async function main() {
   const succeededFiles = results.length - failed.length;
   console.log(`runId ${runId}: นำเข้าสำเร็จ ${succeededFiles}/${results.length} ไฟล์`);
   await logger.info(`import:moves complete for runId ${runId} — ${succeededFiles}/${results.length} succeeded`);
+
+  const leftovers = remainingPlannedZones(
+    summarizePlanByZone(await readRowsForRunId(sheetsClient, SHEET_TRANSFER_PLAN, runId)),
+    targetZoneFilter,
+  );
+  if (leftovers.length > 0) {
+    console.log(formatContinueOtherZonesMessage(leftovers, runId, { justFinishedZone: targetZoneFilter }));
+  }
 
   // Notify only once real transfer documents actually exist to act on — never
   // tag the whole team over a run that created nothing. One message per

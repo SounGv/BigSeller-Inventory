@@ -8,9 +8,21 @@ import { validateMoveFiles } from './move-validation-service.js';
 import { importFiles, updateTransferPlanStatus } from './import-moves-service.js';
 import { notifyTransferBillCreated, type DocumentInfo } from './line-notify-service.js';
 import { recordPendingDocuments, sendTrackingPrompt } from './transfer-tracking-service.js';
+import { getLatestSuccessfulRunId, readRowsForRunId } from './run-data.js';
+import {
+  filterMoveFilesForImport,
+  formatContinueOtherZonesMessage,
+  matchesTargetZonePrefix,
+  remainingPlannedZones,
+  resolveReplan,
+  resolveSyncReuse,
+  summarizePlanByZone,
+  type ZonePlanSummary,
+} from './transfer-reuse.js';
 import { logger } from '../utils/logger.js';
 
 const WAREHOUSE_NAME = process.env.INVENTORY_WAREHOUSE_NAME ?? 'STOCK_5';
+const SHEET_TRANSFER_PLAN = process.env.SHEET_TRANSFER_PLAN ?? 'DB_TRANSFER_PLAN';
 
 export type PipelineStage = 'gate' | 'sync' | 'validate-sync' | 'plan' | 'export' | 'validate-moves' | 'import' | 'done';
 
@@ -22,6 +34,15 @@ export interface PipelineOutcome {
   succeededFiles?: number;
   totalFiles?: number;
   documents?: DocumentInfo[];
+  reusedSync?: boolean;
+  skippedPlan?: boolean;
+  continueOffer?: string;
+  remainingZones?: ZonePlanSummary[];
+}
+
+export interface TransferPipelineOptions {
+  targetZonePrefix?: string;
+  forceFreshPull?: boolean;
 }
 
 function describeError(error: unknown): string {
@@ -29,6 +50,10 @@ function describeError(error: unknown): string {
     return 'BigSeller session หมดอายุระหว่างทำงาน — ต้องให้พนักงานที่มีสิทธิ์รัน "npm run login:bigseller" เพื่อล็อกอินใหม่ก่อน แล้วค่อยสั่งงานอีกครั้ง';
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+function envFlag(name: string): boolean {
+  return (process.env[name] ?? 'false').toLowerCase() === 'true';
 }
 
 /**
@@ -45,14 +70,25 @@ function describeError(error: unknown): string {
  * so the caller can always push a status message back to the group instead
  * of leaving staff wondering whether anything happened.
  *
- * `targetZonePrefix` (optional, e.g. "02U") restricts replenishment to that
- * one zone — parsed from the triggering LINE message text by
- * `line-command-bot.ts`. Still always syncs and exports/imports the whole
- * warehouse's data; only which TARGET positions get planned is narrowed. See
- * `planMoves` in transfer-plan-service.ts for the exact matching rule.
+ * `targetZonePrefix` (optional, e.g. "02U") restricts which TARGET positions
+ * get imported on this command. A combined sync from today is reused instead
+ * of calling syncBigSeller again, and an existing plan for that runId is
+ * reused instead of recomputing, unless the caller sets forceFreshPull
+ * (or FORCE_SYNC=true). The first plan of a run covers every zone so later
+ * zone commands can import from the same snapshot. See transfer-reuse.ts.
  */
-export async function runFullTransferPipeline(sheetsClient: SheetsClient, targetZonePrefix?: string): Promise<PipelineOutcome> {
-  const autoImport = (process.env.AUTO_IMPORT ?? 'false').toLowerCase() === 'true';
+export async function runFullTransferPipeline(
+  sheetsClient: SheetsClient,
+  targetZonePrefixOrOptions?: string | TransferPipelineOptions,
+): Promise<PipelineOutcome> {
+  const options: TransferPipelineOptions = typeof targetZonePrefixOrOptions === 'string' || targetZonePrefixOrOptions === undefined
+    ? { targetZonePrefix: targetZonePrefixOrOptions }
+    : targetZonePrefixOrOptions;
+  const targetZonePrefix = options.targetZonePrefix?.trim() || undefined;
+  const forceFreshPull = options.forceFreshPull === true || envFlag('FORCE_SYNC');
+  const forceReplan = envFlag('FORCE_REPLAN');
+
+  const autoImport = envFlag('AUTO_IMPORT');
   if (!autoImport) {
     return {
       ok: false,
@@ -62,47 +98,117 @@ export async function runFullTransferPipeline(sheetsClient: SheetsClient, target
   }
 
   let runId: string;
+  let reusedSync = false;
   try {
-    const syncResult = await withBigSellerPage('bigseller-sync', (page) => syncBigSeller(page, sheetsClient));
-    runId = syncResult.runId;
+    let latest: string | undefined;
+    try {
+      latest = await getLatestSuccessfulRunId(sheetsClient);
+    } catch {
+      latest = undefined;
+    }
+    const syncDecision = resolveSyncReuse({
+      forceFreshPull,
+      latestRunId: latest,
+      explicitRunId: process.env.RUN_ID,
+    });
+    if (syncDecision.reuse && syncDecision.runId) {
+      runId = syncDecision.runId;
+      reusedSync = true;
+      await logger.info(`transfer pipeline: ${syncDecision.reason}`);
+    } else {
+      await logger.info(`transfer pipeline: ${syncDecision.reason}`);
+      const syncResult = await withBigSellerPage('bigseller-sync', (page) => syncBigSeller(page, sheetsClient));
+      runId = syncResult.runId;
+    }
   } catch (error) {
     return { ok: false, stage: 'sync', message: describeError(error) };
   }
 
   const validation = await validateSync(sheetsClient, runId).catch((error) => ({ ok: false as const, problems: [describeError(error)] }));
   if (!validation.ok) {
-    return { ok: false, stage: 'validate-sync', runId, message: validation.problems.join('; ') };
+    return { ok: false, stage: 'validate-sync', runId, reusedSync, message: validation.problems.join('; ') };
   }
 
-  let plan;
+  let skippedPlan = false;
+  let plan: Array<{ targetPosition?: string }>;
   try {
-    ({ plan } = await planMoves(sheetsClient, runId, targetZonePrefix));
+    const existingRows = await readRowsForRunId(sheetsClient, SHEET_TRANSFER_PLAN, runId);
+    const replan = resolveReplan({ existingRows, requestedZone: targetZonePrefix, forceReplan });
+    if (replan.skip) {
+      skippedPlan = true;
+      plan = existingRows.filter((row) => row.status === 'PLANNED');
+      await logger.info(`transfer pipeline: ${replan.reason}`);
+    } else {
+      await logger.info(`transfer pipeline: ${replan.reason}`);
+      ({ plan } = await planMoves(sheetsClient, runId, replan.planZoneFilter));
+    }
   } catch (error) {
-    return { ok: false, stage: 'plan', runId, message: describeError(error) };
+    return { ok: false, stage: 'plan', runId, reusedSync, skippedPlan, message: describeError(error) };
   }
-  if (plan.length === 0) {
+
+  const plannedForRequest = targetZonePrefix
+    ? plan.filter((row) => matchesTargetZonePrefix(row.targetPosition ?? '', targetZonePrefix))
+    : plan;
+  if (plannedForRequest.length === 0) {
+    const leftovers = await listRemaining(sheetsClient, runId, targetZonePrefix);
     const zoneNote = targetZonePrefix ? `ในโซน ${targetZonePrefix} ` : '';
-    return { ok: true, stage: 'done', runId, succeededFiles: 0, totalFiles: 0, message: `ตรวจสอบแล้ว — ไม่มีตำแหน่ง${zoneNote}ที่ต้องเติมสต็อกในรอบนี้ ไม่ได้สร้างใบย้ายใดๆ` };
+    const continueOffer = leftovers.length > 0
+      ? formatContinueOtherZonesMessage(leftovers, runId, { reusedSync, justFinishedZone: targetZonePrefix })
+      : undefined;
+    return {
+      ok: true,
+      stage: 'done',
+      runId,
+      reusedSync,
+      skippedPlan,
+      succeededFiles: 0,
+      totalFiles: 0,
+      remainingZones: leftovers,
+      continueOffer,
+      message: leftovers.length > 0
+        ? `ไม่มีรายการค้างที่ต้องสร้างใบ${zoneNote}ในรอบนี้`
+        : `ตรวจสอบแล้ว — ไม่มีตำแหน่ง${zoneNote}ที่ต้องเติมสต็อกในรอบนี้ ไม่ได้สร้างใบย้ายใดๆ`,
+    };
   }
 
   const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  let files;
+  let allFiles;
   try {
-    files = await exportMoveFiles(sheetsClient, runId, dateStamp);
+    allFiles = await exportMoveFiles(sheetsClient, runId, dateStamp);
   } catch (error) {
-    return { ok: false, stage: 'export', runId, message: describeError(error) };
+    return { ok: false, stage: 'export', runId, reusedSync, skippedPlan, message: describeError(error) };
   }
 
-  const moveValidation = await validateMoveFiles(files);
+  const moveValidation = await validateMoveFiles(allFiles);
   if (!moveValidation.ok) {
-    return { ok: false, stage: 'validate-moves', runId, message: moveValidation.problems.slice(0, 10).join('; ') };
+    return { ok: false, stage: 'validate-moves', runId, reusedSync, skippedPlan, message: moveValidation.problems.slice(0, 10).join('; ') };
+  }
+
+  const files = filterMoveFilesForImport(allFiles, { targetZonePrefix });
+  if (files.length === 0) {
+    const leftovers = await listRemaining(sheetsClient, runId, targetZonePrefix);
+    const continueOffer = leftovers.length > 0
+      ? formatContinueOtherZonesMessage(leftovers, runId, { reusedSync, justFinishedZone: targetZonePrefix })
+      : undefined;
+    return {
+      ok: true,
+      stage: 'done',
+      runId,
+      reusedSync,
+      skippedPlan,
+      succeededFiles: 0,
+      totalFiles: 0,
+      remainingZones: leftovers,
+      continueOffer,
+      message: `ไม่มีไฟล์นำเข้าสำหรับโซน ${targetZonePrefix} ในแผนรอบนี้`,
+    };
   }
 
   let results, documents: DocumentInfo[];
   try {
     ({ results, documents } = await importFiles(sheetsClient, runId, files, WAREHOUSE_NAME));
   } catch (error) {
-    return { ok: false, stage: 'import', runId, message: describeError(error) };
+    return { ok: false, stage: 'import', runId, reusedSync, skippedPlan, message: describeError(error) };
   }
 
   await updateTransferPlanStatus(sheetsClient, results);
@@ -110,6 +216,10 @@ export async function runFullTransferPipeline(sheetsClient: SheetsClient, target
 
   const failed = results.filter((r) => !r.ok);
   const succeededFiles = results.length - failed.length;
+  const leftovers = await listRemaining(sheetsClient, runId, targetZonePrefix);
+  const continueOffer = leftovers.length > 0
+    ? formatContinueOtherZonesMessage(leftovers, runId, { reusedSync, justFinishedZone: targetZonePrefix })
+    : undefined;
 
   if (succeededFiles > 0) {
     const succeededRows = results.filter((r) => r.ok).flatMap((r) => r.rows);
@@ -142,9 +252,13 @@ export async function runFullTransferPipeline(sheetsClient: SheetsClient, target
       ok: failed.length === 0,
       stage: 'done',
       runId,
+      reusedSync,
+      skippedPlan,
       succeededFiles,
       totalFiles: results.length,
       documents,
+      remainingZones: leftovers,
+      continueOffer,
       message: `นำเข้าสำเร็จ ${succeededFiles}/${results.length} ไฟล์`,
     };
   }
@@ -153,8 +267,17 @@ export async function runFullTransferPipeline(sheetsClient: SheetsClient, target
     ok: false,
     stage: 'import',
     runId,
+    reusedSync,
+    skippedPlan,
     succeededFiles: 0,
     totalFiles: results.length,
+    remainingZones: leftovers,
+    continueOffer,
     message: `นำเข้าไม่สำเร็จเลยทั้ง ${results.length} ไฟล์ — ดูรายละเอียดใน ERROR_LOG`,
   };
+}
+
+async function listRemaining(sheetsClient: SheetsClient, runId: string, justFinishedZone?: string): Promise<ZonePlanSummary[]> {
+  const rows = await readRowsForRunId(sheetsClient, SHEET_TRANSFER_PLAN, runId);
+  return remainingPlannedZones(summarizePlanByZone(rows), justFinishedZone);
 }

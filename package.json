@@ -39,6 +39,7 @@
     "export:moves": "tsx scripts/export-moves.ts",
     "validate:moves": "tsx scripts/validate-moves.ts",
     "preview:moves": "tsx scripts/preview-moves.ts",
+    "status:moves": "tsx scripts/status-moves.ts",
     "import:moves": "tsx scripts/import-moves.ts",
     "capture:line-group-id": "tsx scripts/line-webhook-capture.ts",
     "capture:line-user-ids": "tsx scripts/capture-line-user-ids.ts",
@@ -51,7 +52,7 @@
     "keep-alive": "tsx scripts/session-keeper.ts",
     "wave-engine": "tsx scripts/wave-engine.ts",
     "test": "playwright test",
-    "test:unit": "playwright test tests/replenish-formula.spec.ts tests/transfer-plan-formula.spec.ts tests/sku-sales-remark.spec.ts tests/line-notify.spec.ts tests/wave-engine-tiers.spec.ts tests/cancelled-stock-not-deducted.spec.ts tests/shortage-watch.spec.ts tests/sales-summary-no-data.spec.ts tests/transfer-tracking.spec.ts"
+    "test:unit": "playwright test tests/replenish-formula.spec.ts tests/transfer-plan-formula.spec.ts tests/sku-sales-remark.spec.ts tests/line-notify.spec.ts tests/wave-engine-tiers.spec.ts tests/cancelled-stock-not-deducted.spec.ts tests/shortage-watch.spec.ts tests/sales-summary-no-data.spec.ts tests/transfer-tracking.spec.ts tests/transfer-reuse.spec.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.112.4",

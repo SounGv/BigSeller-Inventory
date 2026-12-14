@@ -5,6 +5,7 @@ import { SheetsClient } from '../src/sheets/sheets-client.js';
 import { runFullTransferPipeline } from '../src/services/transfer-command-service.js';
 import { sendLineGroupMessages } from '../src/services/line-notify-service.js';
 import { applyTrackDecision } from '../src/services/transfer-tracking-service.js';
+import { parseTransferCommand } from '../src/services/transfer-reuse.js';
 import { logger } from '../src/utils/logger.js';
 
 const PORT = Number(process.env.LINE_COMMAND_BOT_PORT ?? 3001);
@@ -20,8 +21,13 @@ const ALLOWED_USER_IDS = new Set(
 // bot understands right now. A tag with no recognized keyword gets a help
 // reply instead of silently doing nothing.
 const TRIGGER_KEYWORDS = ['สร้างใบย้าย', 'ทำใบย้าย', 'ย้ายสินค้า', 'ใบย้าย'];
+const CONTINUE_KEYWORDS = ['ต่อเลย', 'สร้างต่อ', 'โซนอื่น', 'ตำแหน่งอื่น'];
 
 const LINE_REPLY_URL = 'https://api.line.me/v2/bot/message/reply';
+
+const HELP_TEXT = `พิมพ์ "@${BOT_NAME} สร้างใบย้าย 01U" เพื่อสร้างใบย้ายโซนนั้นจากสต๊อกที่ดึงไว้แล้ววันนี้
+พิมพ์ "@${BOT_NAME} สร้างใบย้าย" หรือ "ต่อเลย" เพื่อสร้างโซนที่ยังค้างในแผนรอบนี้
+ถ้าต้องการดึงสต๊อกมาอัปเดตใหม่แล้วคำนวณใหม่ ให้พิมพ์ชัดเจน เช่น "@${BOT_NAME} ดึงสต๊อกใหม่แล้วสร้างใบย้าย"`;
 
 /**
  * Lets whitelisted staff trigger the full sync -> validate -> plan -> export
@@ -37,6 +43,11 @@ const LINE_REPLY_URL = 'https://api.line.me/v2/bot/message/reply';
  * when asked directly. AUTO_IMPORT=true is still required as a second gate
  * (see runFullTransferPipeline) — this bot alone flipping to "live" isn't
  * enough on its own.
+ *
+ * A combined sync and plan from today are reused for later zone commands
+ * (2026-11-25). Only an explicit "ดึงสต๊อกใหม่" (or FORCE_SYNC=true) starts a
+ * fresh pull and recompute. After a zone is imported, the group is offered
+ * the remaining PLANNED zones from the same runId.
  *
  * This process must stay running continuously with a public HTTPS URL
  * pointed at it from the LINE Developers Console (webhook URL) for LINE to
@@ -79,26 +90,7 @@ function isMentioningSelf(message: { text: string; mention?: { mentionees?: { is
 }
 
 function matchesTriggerKeyword(text: string): boolean {
-  return TRIGGER_KEYWORDS.some((kw) => text.includes(kw));
-}
-
-/**
- * Pulls an optional zone-code token (e.g. "02U", "3B", "CR") out of a
- * trigger message like "สร้างใบย้าย 02U ให้หน่อย" — explicit request from the
- * user (2026-08-27), confirmed to mean "every pick position starting with
- * that prefix" (02U-01-01, 02U-02-07, ... all match "02U"), the same
- * `position.split('-')[0]` convention used throughout transfer-plan-service.ts.
- *
- * `BOT_NAME` is stripped first so an English bot name (e.g. "GV Inventory
- * Bot") mentioned in the message never gets mistaken for a zone code — Thai
- * trigger keywords never match the Latin/digit pattern below, so only the
- * bot name needs this treatment. Returns undefined when no such token is
- * found, meaning "no zone filter" (plan every zone, the original behavior).
- */
-function extractZonePrefix(text: string): string | undefined {
-  const withoutBotName = text.split(BOT_NAME).join(' ');
-  const match = withoutBotName.match(/[A-Za-z0-9]{2,6}/);
-  return match ? match[0].toUpperCase() : undefined;
+  return TRIGGER_KEYWORDS.some((kw) => text.includes(kw)) || CONTINUE_KEYWORDS.some((kw) => text.includes(kw));
 }
 
 /**
@@ -117,13 +109,14 @@ function parseTrackCommand(text: string): { decision: 'yes' | 'no'; runId: strin
   return null;
 }
 
-async function runPipelineAndReport(targetZonePrefix?: string): Promise<void> {
+
+async function runPipelineAndReport(targetZonePrefix?: string, forceFreshPull = false): Promise<void> {
   if (pipelineInFlight) return; // guarded by caller, but stay safe if called twice
   pipelineInFlight = true;
   try {
     const sheetsClient = await SheetsClient.create();
-    const outcome = await runFullTransferPipeline(sheetsClient, targetZonePrefix);
-    await logger.info(`line-command-bot: pipeline outcome — ${JSON.stringify(outcome)}`);
+    const outcome = await runFullTransferPipeline(sheetsClient, { targetZonePrefix, forceFreshPull });
+    await logger.info(`line-command-bot: pipeline outcome — ${JSON.stringify({ ...outcome, documents: outcome.documents?.length })}`);
 
     // The success-with-documents case already pushed the full P1-P4
     // breakdown from inside runFullTransferPipeline (via
@@ -140,6 +133,9 @@ async function runPipelineAndReport(targetZonePrefix?: string): Promise<void> {
         lines.push(`สาเหตุ: ${outcome.message}`);
       }
       await sendLineGroupMessages([lines.join('\n')]);
+    }
+    if (outcome.continueOffer) {
+      await sendLineGroupMessages([outcome.continueOffer]);
     }
   } catch (error) {
     await logger.error(`line-command-bot: unhandled pipeline error: ${(error as Error).message}`);
@@ -213,7 +209,7 @@ const server = createServer((req, res) => {
       }
 
       if (!matchesTriggerKeyword(event.message.text)) {
-        await replyText(replyToken, `พิมพ์ "@${BOT_NAME} สร้างใบย้าย" เพื่อสั่งให้ระบบสร้างใบย้ายสินค้าครับ`);
+        await replyText(replyToken, HELP_TEXT);
         continue;
       }
 
@@ -222,10 +218,13 @@ const server = createServer((req, res) => {
         continue;
       }
 
-      const targetZonePrefix = extractZonePrefix(event.message.text);
-      const zoneAckNote = targetZonePrefix ? `เฉพาะโซน ${targetZonePrefix} ` : '';
-      await replyText(replyToken, `รับคำสั่งแล้วครับ กำลังสร้างใบย้ายสินค้า${zoneAckNote}รอสักครู่นะครับ 🙏\nจะแจ้งผลกลับในกลุ่มเมื่อเสร็จ`);
-      void runPipelineAndReport(targetZonePrefix);
+      const command = parseTransferCommand(event.message.text, BOT_NAME);
+      const zoneAckNote = command.targetZonePrefix ? `เฉพาะโซน ${command.targetZonePrefix} ` : '';
+      const reuseNote = command.wantsFreshStockPull
+        ? 'กำลังดึงสต๊อกมาอัปเดตใหม่แล้วสร้างใบย้าย'
+        : 'จะใช้สต๊อกที่ดึงไว้แล้ววันนี้ (ถ้ามี) ไม่ดึงใหม่';
+      await replyText(replyToken, `รับคำสั่งแล้วครับ ${reuseNote} สร้างใบย้ายสินค้า${zoneAckNote}รอสักครู่นะครับ 🙏\nจะแจ้งผลกลับในกลุ่มเมื่อเสร็จ`);
+      void runPipelineAndReport(command.targetZonePrefix, command.wantsFreshStockPull);
     }
   });
 });

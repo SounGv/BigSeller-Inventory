@@ -113,6 +113,19 @@ test.describe('computeReplenishmentCandidates', () => {
     expect(candidates).toHaveLength(0);
   });
 
+  test('excludes JOYROOM-brand SKUs entirely, regardless of prefix style (real request 2026-12-11: "JOYROOM ตัดออก... ตัดออกจากระบบคำนวณแผนย้ายถาวร")', () => {
+    const rows = [
+      locationRow({ sku: 'JOY-JR-WQS02', stockAtPosition: '0', maxStock: '50' }),
+      locationRow({ sku: 'FAN-JOY-WGP13S-PK', stockAtPosition: '0', maxStock: '50' }),
+    ];
+    const stock = new Map([
+      ['JOY-JR-WQS02', { totalWarehouseStock: 100, availableWarehouseStock: 100 }],
+      ['FAN-JOY-WGP13S-PK', { totalWarehouseStock: 100, availableWarehouseStock: 100 }],
+    ]);
+    const candidates = computeReplenishmentCandidates(rows, stock);
+    expect(candidates).toHaveLength(0);
+  });
+
   test('excludes a position whose replenishableQty is too small in absolute terms (≤5), even though it clears the 50%-of-max rule', () => {
     // maxStock=8, stockAtPosition=3 -> raw=5, which is NOT < 8*0.5=4, so the
     // existing half-of-max rule alone would let it through.
@@ -275,16 +288,38 @@ test.describe('findSourcePositions', () => {
     expect(findSourcePositions('SKU1', 'CY-001', rows)).toHaveLength(0);
   });
 
-  test('sorts multiple sources by position code ascending, regardless of quantity (real request 2026-08-27, after PC-036/PC-116 split evenly instead of by size)', () => {
+  test('prefers a real position over ZZZZ — ZZZZ holds stock still being produced, not yet physically in the warehouse (real incident 2026-12-11: FAN-KEY-K516-WH was sourced from ZZZZ into a real transfer document despite a valid alternative position existing; staff caught it and deleted the document by hand)', () => {
     const rows = [
-      storageRow({ position: 'STORAGE-2', availableStock: '50', minStock: '0' }), // more stock...
-      storageRow({ position: 'STORAGE-1', availableStock: '20', minStock: '0' }), // ...but STORAGE-1 still comes first
+      storageRow({ position: 'ZZZZ', availableStock: '200', minStock: '0' }),
+      storageRow({ position: 'PF-001', availableStock: '50', minStock: '0' }),
     ];
-    const sources = findSourcePositions('SKU1', 'CY-001', rows);
-    expect(sources.map((s) => s.position)).toEqual(['STORAGE-1', 'STORAGE-2']);
+    expect(findSourcePositions('SKU1', 'CY-001', rows)).toEqual([{ position: 'PF-001', sourceMovableQty: 50 }]);
   });
 
-  test('position-code sort is numeric-aware — PC-2 comes before PC-10, not after (plain string sort would get this backwards)', () => {
+  test('falls back to ZZZZ only when no real position exists for this SKU at all (explicit follow-up same day: "ถ้าไม่มีตำแหน่งอื่นค่อยเอาใน ZZZZ")', () => {
+    const rows = [storageRow({ position: 'ZZZZ', availableStock: '100', minStock: '0' })];
+    expect(findSourcePositions('SKU1', 'CY-001', rows)).toEqual([{ position: 'ZZZZ', sourceMovableQty: 100 }]);
+  });
+
+  test('still prefers PC over a non-ZZZZ fallback, and only drops to ZZZZ when PC and the fallback are both empty', () => {
+    const rows = [
+      storageRow({ position: 'ZZZZ', availableStock: '200', minStock: '0' }),
+      storageRow({ position: 'PC-001', availableStock: '30', minStock: '0' }),
+      storageRow({ position: 'PF-001', availableStock: '50', minStock: '0' }),
+    ];
+    expect(findSourcePositions('SKU1', 'CY-001', rows)).toEqual([{ position: 'PC-001', sourceMovableQty: 30 }]);
+  });
+
+  test('sorts multiple sources by remaining movable qty ascending — drains the smallest pile first (real request 2026-12-11, after confirming one PC position commonly holds stock for dozens of unrelated SKUs, so "lower position code" was never actually about clearing out a pallet)', () => {
+    const rows = [
+      storageRow({ position: 'STORAGE-1', availableStock: '50', minStock: '0' }), // more stock...
+      storageRow({ position: 'STORAGE-2', availableStock: '20', minStock: '0' }), // ...so STORAGE-2 (less) comes first, even though its code sorts later
+    ];
+    const sources = findSourcePositions('SKU1', 'CY-001', rows);
+    expect(sources.map((s) => s.position)).toEqual(['STORAGE-2', 'STORAGE-1']);
+  });
+
+  test('position code is only a tiebreaker for equal remaining qty, and that tiebreak is numeric-aware — PC-2 comes before PC-10, not after (plain string sort would get this backwards)', () => {
     const rows = [
       storageRow({ position: 'PC-10', availableStock: '20', minStock: '0' }),
       storageRow({ position: 'PC-2', availableStock: '20', minStock: '0' }),
@@ -299,28 +334,28 @@ test.describe('findSourcePositions', () => {
     expect(findSourcePositions('SKU1', 'CY-001', rows)).toHaveLength(0);
   });
 
-  test('prefers a PC source over a larger non-PC source when the target zone is CR/CB/CY/CW/3B (real request 2026-08-27: "ลังเศษ" broken-carton stock lives in PC)', () => {
+  test('prefers a PC source over a larger non-PC source (real request 2026-08-27: "ลังเศษ" broken-carton stock lives in PC)', () => {
     const rows = [
       storageRow({ position: 'PC-01', availableStock: '10', minStock: '0' }),
       storageRow({ position: 'STORAGE-1', availableStock: '100', minStock: '0' }),
     ];
-    const sources = findSourcePositions('SKU1', 'CR-001', rows); // CY-001 default target is also PC-priority, so use CR explicitly here
+    const sources = findSourcePositions('SKU1', 'CR-001', rows);
     expect(sources.map((s) => s.position)).toEqual(['PC-01']);
   });
 
-  test('falls back to non-PC sources when no PC source has movable stock, for a CR/CB/CY/CW/3B target', () => {
+  test('falls back to non-PC sources when no PC source has movable stock', () => {
     const rows = [storageRow({ position: 'STORAGE-1', availableStock: '100', minStock: '0' })];
     const sources = findSourcePositions('SKU1', 'CB-001', rows);
     expect(sources.map((s) => s.position)).toEqual(['STORAGE-1']);
   });
 
-  test('does not apply PC-priority for a target zone outside CR/CB/CY/CW/3B (e.g. 01U) — normal position-code-ascending order applies to all sources', () => {
+  test('PC-priority applies to every target zone, not just CR/CB/CY/CW/3B — PC wins even for an 01U target, even with MORE remaining qty than the non-PC source (real request 2026-12-11, after sku 75137 was sourced from PH-019 for an 01U target when staff wanted it pulled from PC-105 instead)', () => {
     const rows = [
-      storageRow({ position: 'STORAGE-1', availableStock: '100', minStock: '0' }),
-      storageRow({ position: 'PC-01', availableStock: '10', minStock: '0' }),
+      storageRow({ position: 'PH-019', availableStock: '606', minStock: '0' }), // less remaining qty than PC-105...
+      storageRow({ position: 'PC-105', availableStock: '1560', minStock: '0' }), // ...but PC still wins regardless of quantity
     ];
     const sources = findSourcePositions('SKU1', '01U-01-01', rows);
-    expect(sources.map((s) => s.position)).toEqual(['PC-01', 'STORAGE-1']); // "PC-01" < "STORAGE-1" alphabetically — PC isn't prioritized here, just sorts first coincidentally
+    expect(sources.map((s) => s.position)).toEqual(['PC-105']);
   });
 });
 

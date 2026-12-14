@@ -26,6 +26,42 @@ const NO_PICK_POSITION_MARKER = 'ไม่มีตำแหน่งหยิ�
 const GIFT_POSITION_MARKER = 'ของแถม';
 
 /**
+ * JOYROOM-brand SKUs — excluded from the whole transfer-plan calculation
+ * permanently per user request (2026-12-11: "JOYROOM ตัดออก... ตัดออกจาก
+ * ระบบคำนวณแผนย้ายถาวร"). Confirmed against real synced SKU codes in
+ * DB_LOCATION_CURRENT: every JOYROOM SKU is either prefixed "JOY-" (the
+ * JOY-JR-*, JOY-S-*, JOY-SA*, JOY-TCF*, JOY-TCG*, JOY-SY-* cable/case
+ * families) or carries "-JOY-" mid-string (the FAN-JOY-WGP* mice sold under
+ * Fantech's own SKU codes). No non-JOYROOM SKU in the synced data matches
+ * either pattern, so this is safe without a brand/product-name column (the
+ * sheets only carry sku, not product name).
+ */
+/**
+ * ZZZZ holds stock still being produced / incoming — not yet physically in
+ * the warehouse (see the same assumption already documented in
+ * shortage-watch-service.ts: "Stock sitting in the storage position named
+ * ZZZZ = still being produced, so not refillable yet"). findSourcePositions
+ * never treated it specially, so it was picked over a perfectly good
+ * alternative position (real incident 2026-12-11: FAN-KEY-K516-WH sourced
+ * from ZZZZ while PF-001(ตึกใหม่) had 580 units free — staff caught it and
+ * deleted the wrongly-created document). Per explicit follow-up from the
+ * same user the same day ("ถ้าไม่มีตำแหน่งอื่นค่อยเอาใน ZZZZ" — only draw from
+ * ZZZZ if there's truly nowhere else), ZZZZ is not banned outright: it is the
+ * last-resort tier in findSourcePositions below, tried only when every real
+ * position (PC or otherwise) is empty or doesn't exist for this SKU.
+ */
+const INCOMING_PRODUCTION_POSITION = 'ZZZZ';
+
+function isIncomingProductionPosition(position: string): boolean {
+  return position === INCOMING_PRODUCTION_POSITION;
+}
+
+function isJoyroomSku(sku: string): boolean {
+  const upper = sku.toUpperCase();
+  return upper.startsWith('JOY-') || upper.includes('-JOY-');
+}
+
+/**
  * Zones whose positions can physically hold a full unopened carton — per
  * user request (2026-08-25): "ตำแหน่งที่วางทั้งลังได้" turned out, after
  * clarifying, to just mean "every position in these 5 zones", not a specific
@@ -229,6 +265,7 @@ export function computeReplenishmentCandidates(
     if (row.positionType !== TARGET_POSITION_TYPE) continue; // only a pick position can be a replenishment target
     if (isNoPickPosition(row.position)) continue; // can't replenish a position that doesn't physically exist
     if (isGiftPosition(row.position)) continue; // gift-with-purchase items — staff handle these by hand, never auto-planned
+    if (isJoyroomSku(row.sku)) continue; // JOYROOM brand — excluded from transfer planning entirely (2026-12-11)
     if (normalizedZonePrefix && !row.position.split('-')[0].toUpperCase().startsWith(normalizedZonePrefix)) continue;
 
     const rawReplenishableQty = Math.max(0, row.maxStock - row.stockAtPosition);
@@ -287,32 +324,39 @@ export interface SourceCandidate {
 }
 
 /**
- * Zone prefixes whose replenishment target should be sourced from "PC"
- * (ชั้นลอย, see `sourceAreaOf` in move-export-service.ts) positions before
- * anywhere else. Explicit rule from the user (2026-08-27): "ตำแหน่งจัดเก็บลังเศษ
- * ขึ้นต้นด้วย PC เทียบหาในตำแหน่ง PC ก่อนถ้าเป็นการเติมตำแหน่ง CR-CB-CY-CW-3B" — PC
- * positions hold loose/broken-carton (ลังเศษ) stock, which is the preferred
- * source for these five zones specifically. Matched on the target's zone
- * PREFIX (before the first hyphen), the same convention as
- * `CARTON_ZONE_PREFIXES` above.
+ * PC (ชั้นลอย, see `sourceAreaOf` in move-export-service.ts) positions hold
+ * loose/broken-carton (ลังเศษ) stock, and are the preferred source for a
+ * replenishment move — ANY target zone, not just a specific list. Originally
+ * (2026-08-27) this only applied to targets in CR/CB/CY/CW/3B: "ตำแหน่งจัดเก็บ
+ * ลังเศษขึ้นต้นด้วย PC เทียบหาในตำแหน่ง PC ก่อนถ้าเป็นการเติมตำแหน่ง CR-CB-CY-CW-3B".
+ * Broadened to every zone after a real 01U replenishment (sku 75137) sourced
+ * from PH-019 — a valid storage position with less remaining stock than
+ * PC-105 under the smallest-pile-first rule above — when staff explicitly
+ * wanted it pulled from PC instead (2026-12-11: "เลือกเอาโซน PC ก่อน"). PC is
+ * now tried first for every target; the smallest-pile-first rule still
+ * decides the order *within* whichever source list (PC, or the non-PC
+ * fallback) ends up being used.
  */
-const PC_PRIORITY_TARGET_ZONE_PREFIXES = new Set(['CR', 'CB', 'CY', 'CW', '3B']);
 const PC_SOURCE_ZONE_PREFIX = 'PC';
-
-function prefersPcSource(targetPosition: string): boolean {
-  return PC_PRIORITY_TARGET_ZONE_PREFIXES.has(targetPosition.split('-')[0]);
-}
 
 
 /**
  * Phase 4: storage/other positions of the same SKU that can actually give up
- * stock, sorted by POSITION CODE ascending (e.g. PC-036 before PC-116) —
- * explicit rule from the user (2026-08-27), given after seeing a real SKU
- * split evenly across two storage positions (PC-036, PC-116) that each had
- * plenty of stock: "ถ้ารุ่นไหนมีหลายตำแหน่งเก็บ ให้เลือกจากเลขที่น้อยกว่า เช่น PC-036-
- * PC-116" — always prefer the lower position code, regardless of how much
- * stock each side has. This SUPERSEDES an earlier "fullest source first, to
- * minimize line items" rule; that quantity-based ordering no longer applies.
+ * stock, sorted by REMAINING MOVABLE QTY ascending (smallest pile first) —
+ * explicit rule from the user (2026-12-11), given after confirming a single
+ * PC "pallet" position commonly holds stock for dozens of unrelated SKUs
+ * (e.g. PC-001 alone held 27 different SKUs) — a storage position is never
+ * dedicated to one SKU, so "lower position code" was never actually about
+ * clearing out the pallet. What drains a position of THIS sku is pulling
+ * from whichever of its positions holds the LEAST of it first, e.g. a SKU
+ * with 5 units in PC-001 and 50 in PC-003 should empty the 5 in PC-001
+ * before touching PC-003, consolidating the remainder into fewer positions
+ * instead of leaving small leftovers scattered everywhere.
+ *
+ * This SUPERSEDES the earlier (2026-08-27) "lower position code first,
+ * regardless of quantity" rule, which itself had superseded an even older
+ * "largest source first" rule — position code is now only a tiebreaker for
+ * two sources with the identical remaining qty, so sort stays deterministic.
  * `localeCompare` with `numeric: true` avoids the classic string-sort bug
  * where "PC-10" would otherwise sort before "PC-2".
  *
@@ -327,14 +371,14 @@ function prefersPcSource(targetPosition: string): boolean {
  * give, the plan moves the smaller unlocked amount instead of failing or
  * ignoring the lock. Do not switch this to `stockAtPosition`.
  *
- * For a target in one of `PC_PRIORITY_TARGET_ZONE_PREFIXES`, PC positions are
- * tried FIRST (see {@link prefersPcSource}): if any PC source has movable
- * stock, only PC sources are returned (still ordered position-code ascending
- * among themselves) — otherwise this falls back to the full candidate list
- * below, same as every other zone.
+ * PC positions are always tried FIRST, for every target zone: if any PC
+ * source has movable stock, only PC sources are returned (still ordered
+ * smallest-remaining-qty first among themselves) — otherwise this falls back
+ * to every other real (non-ZZZZ) position, and only as a last resort — when
+ * NO real position has anything to give, PC or not — to ZZZZ.
  */
 export function findSourcePositions(sku: string, targetPosition: string, locationRows: Record<string, string>[]): SourceCandidate[] {
-  const allSources = locationRows
+  const eligible = locationRows
     .map(parseLocationRecord)
     .filter((row) =>
       row.sku === sku &&
@@ -343,17 +387,21 @@ export function findSourcePositions(sku: string, targetPosition: string, locatio
       !isNoPickPosition(row.position) &&
       !isGiftPosition(row.position) &&
       row.availableStock > 0,
-    )
-    .map((row) => ({ position: row.position, sourceMovableQty: Math.max(0, row.availableStock - row.minStock) }))
-    .filter((c) => c.sourceMovableQty > 0)
-    .sort((a, b) => a.position.localeCompare(b.position, undefined, { numeric: true, sensitivity: 'base' }));
+    );
 
-  if (prefersPcSource(targetPosition)) {
-    const pcSources = allSources.filter((c) => c.position.split('-')[0] === PC_SOURCE_ZONE_PREFIX);
-    if (pcSources.length > 0) return pcSources;
-  }
+  const toCandidates = (rows: typeof eligible) =>
+    rows
+      .map((row) => ({ position: row.position, sourceMovableQty: Math.max(0, row.availableStock - row.minStock) }))
+      .filter((c) => c.sourceMovableQty > 0)
+      .sort((a, b) => a.sourceMovableQty - b.sourceMovableQty || a.position.localeCompare(b.position, undefined, { numeric: true, sensitivity: 'base' }));
 
-  return allSources;
+  const realSources = toCandidates(eligible.filter((row) => !isIncomingProductionPosition(row.position)));
+
+  const pcSources = realSources.filter((c) => c.position.split('-')[0] === PC_SOURCE_ZONE_PREFIX);
+  if (pcSources.length > 0) return pcSources;
+  if (realSources.length > 0) return realSources;
+
+  return toCandidates(eligible.filter((row) => isIncomingProductionPosition(row.position)));
 }
 
 /** Phase 4+5: walks each candidate's source list, splitting across multiple source positions if one alone can't cover the need. */
